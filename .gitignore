@@ -1,0 +1,5 @@
+build/
+# Bibliothèques téléchargées par scripts/fetch_libs.sh (seul lv_conf.h est versionné)
+libraries/*
+!libraries/lv_conf.h
+.DS_Store
