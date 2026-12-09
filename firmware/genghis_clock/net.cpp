@@ -157,8 +157,17 @@ static void handleRoot() {
     h += "<label>Extinction sur batterie (s, 0 = jamais)</label><input name=sl type=number min=0 max=3600 value=" + String(g_settings.sleepS) + ">";
     h += "<label>Home Assistant : URL (ex. https://xxx.ts.net)</label><input name=hau inputmode=url value=\"" + htmlEscape(g_settings.haUrl) + "\">";
     h += String("<label>Home Assistant : jeton longue duree (") + (g_settings.haToken.length() ? "defini, vide = inchange" : "absent") + ")</label><input name=hat type=password autocomplete=off>";
-    h += "<label>Nouveau mot de passe (vide = inchange, 8 car. min)</label><input name=pw type=password autocomplete=new-password>";
     h += "<button>Enregistrer</button></form></div>";
+
+    // Formulaire séparé : évite que le navigateur y glisse un mot de passe généré
+    h += "<h2>Mot de passe</h2><div class=card><form method=POST action=/password>"
+         "<label>Nouveau mot de passe (8 a 63 caracteres)</label>"
+         "<input name=pw1 type=text autocomplete=off autocapitalize=off spellcheck=false>"
+         "<label>Confirmation</label>"
+         "<input name=pw2 type=text autocomplete=off autocapitalize=off spellcheck=false>"
+         "<button>Changer le mot de passe</button></form>"
+         "<p class=muted>Oublie ? Sur la montre : ecran d'infos, appui long sur le titre "
+         "\"Genghis Clock\" : il revient a la valeur par defaut.</p></div>";
   }
 
   h += "<h2>Systeme</h2><div class=card>"
@@ -204,19 +213,22 @@ static void handleSettings() {
   tok.trim();
   if (tok.length() > 20) g_settings.haToken = tok;
   haRefresh();
-  String pw = server.arg("pw");
-  bool pwChanged = false;
-  if (pw.length() >= 8 && pw.length() <= 63) {
-    g_settings.password = pw;
-    pwChanged = true;
-  }
   settingsSave();
-  if (pwChanged) ArduinoOTA.setPassword(g_settings.password.c_str());
   settingsApplyTz();
   boardSetBrightness(g_settings.brightness);
   netRequestWeather();
-  sendMsg(pwChanged ? "Reglages enregistres. Mot de passe change : reconnecte-toi avec le nouveau."
-                    : "Reglages enregistres.");
+  sendMsg("Reglages enregistres.");
+}
+
+static void handlePassword() {
+  if (!auth()) return;
+  String a = server.arg("pw1"), b = server.arg("pw2");
+  if (a != b) return sendMsg("<span class=warn>Les deux saisies ne correspondent pas.</span>");
+  if (a.length() < 8 || a.length() > 63) return sendMsg("<span class=warn>8 a 63 caracteres.</span>");
+  g_settings.password = a;
+  settingsSave();
+  ArduinoOTA.setPassword(g_settings.password.c_str());
+  sendMsg("Mot de passe change. Reconnecte-toi avec le nouveau (utilisateur admin).");
 }
 
 static bool s_uploadAuthorized = false;
@@ -277,6 +289,7 @@ static void handlePull() {
 static void registerRoutes() {
   server.on("/", HTTP_GET, handleRoot);
   server.on("/settings", HTTP_POST, handleSettings);
+  server.on("/password", HTTP_POST, handlePassword);
   server.on("/update", HTTP_POST, handleUploadDone, handleUploadChunk);
   server.on("/pull", HTTP_POST, handlePull);
   server.on("/reboot", HTTP_POST, []() {

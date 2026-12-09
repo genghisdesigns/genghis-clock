@@ -33,6 +33,7 @@ struct ClimRow {
 };
 static ClimRow rows[HA_MAX_CLIMATE];
 static uint32_t s_homeFlashUntil = 0;
+static uint32_t s_infoHoldUntil = 0;
 
 static bool s_sleeping = false;
 static uint32_t s_lastActivity = 0;
@@ -174,6 +175,15 @@ static void onWifiBtn(lv_event_t *) {
   netStartPortal();
   refreshInfo();
 }
+// Mot de passe oublié : appui long sur le titre "Genghis Clock" de l'écran d'infos.
+// Il faut avoir la montre en main, c'est la preuve d'accès.
+static void onResetPassword(lv_event_t *) {
+  g_settings.password = GENGHIS_PASSWORD;
+  settingsSave();
+  lv_label_set_text(lblInfo, "Mot de passe remis a\n" GENGHIS_PASSWORD "\n(utilisateur admin)");
+  s_infoHoldUntil = millis() + 6000;
+}
+
 static void onProgTap(lv_event_t *) {
   lv_scr_load(scrClock);
   refreshClock(true);
@@ -427,6 +437,9 @@ static void buildInfo() {
   lv_obj_add_event_cb(scrInfo, onInfoBgTap, LV_EVENT_CLICKED, nullptr);
   lv_obj_t *t = mkLabel(scrInfo, &lv_font_montserrat_24, C_ACCENT, -175);
   lv_label_set_text(t, "Genghis Clock");
+  lv_obj_add_flag(t, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_set_ext_click_area(t, 12);
+  lv_obj_add_event_cb(t, onResetPassword, LV_EVENT_LONG_PRESSED, nullptr);
   lblInfo = mkLabel(scrInfo, &lv_font_montserrat_18, lv_color_white(), -80);
   lv_label_set_long_mode(lblInfo, LV_LABEL_LONG_WRAP);
   lv_obj_set_width(lblInfo, 330);
@@ -661,7 +674,7 @@ void uiLoop() {
       refreshHome();
     }
     static uint32_t lastInfo = 0;
-    if (act == scrInfo && millis() - lastInfo > 1000) {
+    if (act == scrInfo && millis() - lastInfo > 1000 && millis() > s_infoHoldUntil) {
       lastInfo = millis();
       refreshInfo();
     }
