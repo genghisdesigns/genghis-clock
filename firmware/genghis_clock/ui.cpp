@@ -6,6 +6,8 @@
 #include <lvgl.h>
 #include <time.h>
 
+LV_FONT_DECLARE(font_time_120);  // chiffres 0-9, ":" et "-" en Montserrat Medium 120 px
+
 #define W 466
 #define H 466
 #define C_ACCENT lv_color_hex(0xF5A623)
@@ -196,8 +198,7 @@ static void buildClock() {
 
   lblWx = mkLabel(cont, &lv_font_montserrat_28, lv_color_white(), -128);
   lblWxSub = mkLabel(cont, &lv_font_montserrat_20, C_DIM, -94);
-  lblTime = mkLabel(cont, &lv_font_montserrat_48, lv_color_white(), -6);
-  lv_obj_set_style_transform_zoom(lblTime, 540, 0);  // ~2,1x : la plus grande police intégrée fait 48 px
+  lblTime = mkLabel(cont, &font_time_120, lv_color_white(), -6);
   lblDate = mkLabel(cont, &lv_font_montserrat_28, C_ACCENT, 78);
   lblHome = mkLabel(cont, &lv_font_montserrat_20, C_DIM, 118);
   lblStatus = mkLabel(cont, &lv_font_montserrat_20, C_DIM, 162);
@@ -253,10 +254,6 @@ static const char *batterySymbol(int pct) {
 static void setTimeText(const char *txt) {
   if (strcmp(lv_label_get_text(lblTime), txt) == 0) return;
   lv_label_set_text(lblTime, txt);
-  lv_obj_update_layout(lblTime);
-  // pivot au centre pour que le zoom reste centré
-  lv_obj_set_style_transform_pivot_x(lblTime, lv_obj_get_width(lblTime) / 2, 0);
-  lv_obj_set_style_transform_pivot_y(lblTime, lv_obj_get_height(lblTime) / 2, 0);
 }
 
 static void refreshClock(bool force) {

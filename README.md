@@ -82,4 +82,6 @@ scripts/              téléchargement des bibliothèques, compilation
 .github/workflows/    compilation + release automatiques
 ```
 
+Police de l'heure : Montserrat Medium 120 px (licence SIL OFL), générée avec lv_font_conv.
+
 Bibliothèques (versions figées) : LVGL 8.4.0, GFX Library for Arduino 1.6.4, SensorLib 0.3.3, XPowersLib 0.2.6 (fournies par Waveshare), WiFiManager 2.0.17, ArduinoJson 7.4.3.

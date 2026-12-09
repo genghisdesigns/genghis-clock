@@ -26,6 +26,8 @@ static UpdateProgressCb s_progress = nullptr;
 
 static portMUX_TYPE s_wxMux = portMUX_INITIALIZER_UNLOCKED;
 static Weather s_weather{false, 0, 0, 0, 0, 0};
+static char s_wxStatus[96] = "pas encore interrogee";  // diagnostic affiché sur la page web
+#define WX_STATUS(...) snprintf(s_wxStatus, sizeof(s_wxStatus), __VA_ARGS__)
 static TaskHandle_t s_wxTask = nullptr;
 
 // --------------------------------------------------------------------------
@@ -115,6 +117,7 @@ static void handleRoot() {
   if (b.present)
     h += "<tr><td>Batterie</td><td>" + String(b.percent) + " % &middot; " + String(b.mv / 1000.0f, 2) + " V" +
          (b.charging ? " &middot; en charge" : "") + "</td></tr>";
+  h += "<tr><td>Meteo</td><td>" + htmlEscape(String(s_wxStatus)) + "</td></tr>";
   h += "<tr><td>Memoire</td><td>" + String(ESP.getFreeHeap() / 1024) + " ko libres</td></tr>";
   h += "</table></div>";
 
@@ -320,11 +323,20 @@ static void fetchWeather() {
   client.setInsecure();  // pas de vérification du certificat : suffisant pour la météo
   HTTPClient http;
   http.setTimeout(8000);
-  if (!http.begin(client, url)) return;
+  if (!http.begin(client, url)) {
+    WX_STATUS("connexion impossible");
+    return;
+  }
   int code = http.GET();
   if (code == 200) {
+    // getString() gère le transfert "chunked" ; lire getStream() directement
+    // mélangeait les tailles de blocs au JSON (bug de la v1).
+    String body = http.getString();
     JsonDocument doc;
-    if (!deserializeJson(doc, http.getStream())) {
+    DeserializationError jerr = deserializeJson(doc, body);
+    if (jerr) {
+      WX_STATUS("JSON invalide : %s", jerr.c_str());
+    } else {
       Weather w;
       w.valid = true;
       w.temp = doc["current"]["temperature_2m"] | 0.0f;
@@ -335,8 +347,10 @@ static void fetchWeather() {
       portENTER_CRITICAL(&s_wxMux);
       s_weather = w;
       portEXIT_CRITICAL(&s_wxMux);
+      WX_STATUS("OK (%.1f C, code %d)", w.temp, w.code);
     }
   } else {
+    WX_STATUS("erreur HTTP %d %s", code, HTTPClient::errorToString(code).c_str());
     Serial.printf("[meteo] HTTP %d\n", code);
   }
   http.end();
