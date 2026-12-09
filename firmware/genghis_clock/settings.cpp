@@ -26,6 +26,8 @@ void settingsLoad() {
   g_settings.brightness = prefs.getUChar("bright", 180);
   g_settings.sleepS = prefs.getUShort("sleep", 60);
   g_settings.password = prefs.getString("pass", GENGHIS_PASSWORD);
+  g_settings.haUrl = prefs.getString("haUrl", "");
+  g_settings.haToken = prefs.getString("haTok", "");
   prefs.end();
   if (g_settings.brightness < 10) g_settings.brightness = 10;
 }
@@ -41,6 +43,8 @@ void settingsSave() {
   prefs.putUChar("bright", g_settings.brightness);
   prefs.putUShort("sleep", g_settings.sleepS);
   prefs.putString("pass", g_settings.password);
+  prefs.putString("haUrl", g_settings.haUrl);
+  prefs.putString("haTok", g_settings.haToken);
   prefs.end();
 }
 

@@ -3,6 +3,7 @@
 #include "board.h"
 #include "net.h"
 #include "settings.h"
+#include "ha.h"
 #include <lvgl.h>
 #include <time.h>
 
@@ -22,6 +23,16 @@ static lv_obj_t *scrClock, *scrInfo, *scrProg;
 static lv_obj_t *arcSec, *cont, *lblTime, *lblDate, *lblWx, *lblWxSub, *lblHome, *lblStatus;
 static lv_obj_t *lblInfo, *lblTzBtn;
 static lv_obj_t *arcProg, *lblProgPct, *lblProgMsg;
+static lv_obj_t *scrHome, *lblHomeTitle, *lblHomeTop, *lblHomePr, *lblHomeMsg, *pcRow;
+
+struct ClimRow {
+  lv_obj_t *row, *name, *cur, *set, *pwr;
+  float pendingSet;
+  uint8_t pendingState;  // 0 rien, 1 à envoyer, 2 envoyé
+  uint32_t lastPress;
+};
+static ClimRow rows[HA_MAX_CLIMATE];
+static uint32_t s_homeFlashUntil = 0;
 
 static bool s_sleeping = false;
 static uint32_t s_lastActivity = 0;
@@ -168,9 +179,216 @@ static void onProgTap(lv_event_t *) {
   refreshClock(true);
 }
 
+// --------------------------------------------------------------------------
+//  Balayage gauche/droite entre l'horloge et l'écran Maison
+// --------------------------------------------------------------------------
+static void onGesture(lv_event_t *e) {
+  lv_obj_t *scr = lv_event_get_current_target(e);
+  lv_dir_t dir = lv_indev_get_gesture_dir(lv_indev_get_act());
+  if (scr == scrClock && dir == LV_DIR_LEFT) {
+    lv_scr_load_anim(scrHome, LV_SCR_LOAD_ANIM_MOVE_LEFT, 200, 0, false);
+  } else if (scr == scrHome && dir == LV_DIR_RIGHT) {
+    lv_scr_load_anim(scrClock, LV_SCR_LOAD_ANIM_MOVE_RIGHT, 200, 0, false);
+    refreshClock(true);
+  } else {
+    return;
+  }
+  lv_indev_wait_release(lv_indev_get_act());  // pas de "clic" à la fin du balayage
+}
+
+// --------------------------------------------------------------------------
+//  Écran Maison (Home Assistant)
+// --------------------------------------------------------------------------
+static void homeFlash(const char *msg) {
+  lv_label_set_text(lblHomeTitle, msg);
+  s_homeFlashUntil = millis() + 2000;
+}
+
+static void onStep(lv_event_t *e) {
+  int code = (int)(intptr_t)lv_event_get_user_data(e);
+  int i = code & 0x0F;
+  int dir = (code & 0x10) ? 1 : -1;
+  HaData d = haData();
+  if (!d.valid || i >= d.nClimate) return;
+  ClimRow &r = rows[i];
+  float base = r.pendingState ? r.pendingSet : d.cl[i].set;
+  float v = base + dir * d.cl[i].step;
+  if (v < 7) v = 7;
+  if (v > 32) v = 32;
+  r.pendingSet = v;
+  r.pendingState = 1;
+  r.lastPress = millis();
+  lv_label_set_text_fmt(r.set, "%.1f", v);
+}
+
+static void onClimPower(lv_event_t *e) {
+  int i = (int)(intptr_t)lv_event_get_user_data(e);
+  HaData d = haData();
+  if (!d.valid || i >= d.nClimate) return;
+  bool isOff = strcmp(d.cl[i].state, "off") == 0;
+  haCall("climate", isOff ? "turn_on" : "turn_off", String("{\"entity_id\":\"") + d.cl[i].id + "\"}");
+  lv_obj_set_style_bg_color(rows[i].pwr, lv_color_hex(0x48484A), 0);
+  homeFlash(isOff ? "Allumage..." : "Arret...");
+}
+
+static void onPcOn(lv_event_t *) {
+  haCall("switch", "turn_on", "{\"entity_id\":\"switch.pc_bureau\"}");
+  homeFlash("PC : allumage...");
+}
+static void onPcSleep(lv_event_t *) {
+  haCall("script", "turn_on", "{\"entity_id\":\"script.pc_veille\"}");
+  homeFlash("PC : mise en veille...");
+}
+static void onHomeBgTap(lv_event_t *e) {
+  if (lv_event_get_target(e) == scrHome) {
+    lv_scr_load(scrClock);
+    refreshClock(true);
+  }
+}
+
+static lv_obj_t *smallBtn(lv_obj_t *parent, const char *txt, int x, int w, lv_event_cb_t cb, void *ud,
+                          lv_event_code_t code = LV_EVENT_CLICKED) {
+  lv_obj_t *b = lv_btn_create(parent);
+  lv_obj_set_size(b, w, 40);
+  lv_obj_align(b, LV_ALIGN_LEFT_MID, x, 0);
+  lv_obj_set_style_bg_color(b, lv_color_hex(0x2C2C2E), 0);
+  lv_obj_set_style_radius(b, 20, 0);
+  lv_obj_set_style_pad_all(b, 0, 0);
+  lv_obj_set_ext_click_area(b, 4);
+  lv_obj_add_event_cb(b, cb, code, ud);
+  lv_obj_t *l = lv_label_create(b);
+  lv_obj_set_style_text_font(l, &lv_font_montserrat_20, 0);
+  lv_label_set_text(l, txt);
+  lv_obj_center(l);
+  return b;
+}
+
+static void buildHome() {
+  scrHome = mkScreen();
+  lv_obj_add_event_cb(scrHome, onGesture, LV_EVENT_GESTURE, nullptr);
+  lv_obj_add_event_cb(scrHome, onHomeBgTap, LV_EVENT_CLICKED, nullptr);
+
+  lblHomeTitle = mkLabel(scrHome, &lv_font_montserrat_24, C_ACCENT, -182);
+  lv_label_set_text(lblHomeTitle, LV_SYMBOL_HOME " Maison");
+  lblHomeTop = mkLabel(scrHome, &lv_font_montserrat_20, lv_color_white(), -146);
+
+  for (int i = 0; i < HA_MAX_CLIMATE; i++) {
+    ClimRow &r = rows[i];
+    r.row = lv_obj_create(scrHome);
+    lv_obj_set_size(r.row, 362, 46);
+    lv_obj_align(r.row, LV_ALIGN_CENTER, 0, -96 + i * 54);
+    lv_obj_set_style_bg_opa(r.row, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(r.row, 0, 0);
+    lv_obj_set_style_pad_all(r.row, 0, 0);
+    lv_obj_clear_flag(r.row, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(r.row, LV_OBJ_FLAG_CLICKABLE);
+
+    r.name = lv_label_create(r.row);
+    lv_obj_set_style_text_font(r.name, &lv_font_montserrat_18, 0);
+    lv_obj_set_style_text_color(r.name, lv_color_white(), 0);
+    lv_label_set_long_mode(r.name, LV_LABEL_LONG_DOT);
+    lv_obj_set_width(r.name, 92);
+    lv_obj_align(r.name, LV_ALIGN_LEFT_MID, 2, -9);
+
+    r.cur = lv_label_create(r.row);
+    lv_obj_set_style_text_font(r.cur, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(r.cur, C_DIM, 0);
+    lv_obj_align(r.cur, LV_ALIGN_LEFT_MID, 2, 12);
+
+    smallBtn(r.row, LV_SYMBOL_MINUS, 100, 44, onStep, (void *)(intptr_t)(i));
+    r.set = lv_label_create(r.row);
+    lv_obj_set_style_text_font(r.set, &lv_font_montserrat_22, 0);
+    lv_obj_set_style_text_color(r.set, lv_color_white(), 0);
+    lv_obj_set_width(r.set, 62);
+    lv_obj_set_style_text_align(r.set, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(r.set, LV_ALIGN_LEFT_MID, 146, 0);
+    smallBtn(r.row, LV_SYMBOL_PLUS, 210, 44, onStep, (void *)(intptr_t)(i | 0x10));
+    r.pwr = smallBtn(r.row, LV_SYMBOL_POWER, 268, 90, onClimPower, (void *)(intptr_t)i);
+  }
+
+  pcRow = lv_obj_create(scrHome);
+  lv_obj_set_size(pcRow, 300, 46);
+  lv_obj_align(pcRow, LV_ALIGN_CENTER, 0, 128);
+  lv_obj_set_style_bg_opa(pcRow, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(pcRow, 0, 0);
+  lv_obj_set_style_pad_all(pcRow, 0, 0);
+  lv_obj_clear_flag(pcRow, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_clear_flag(pcRow, LV_OBJ_FLAG_CLICKABLE);
+  smallBtn(pcRow, LV_SYMBOL_POWER " PC", 0, 144, onPcOn, nullptr, LV_EVENT_LONG_PRESSED);
+  smallBtn(pcRow, "Veille PC", 156, 144, onPcSleep, nullptr, LV_EVENT_LONG_PRESSED);
+
+  lblHomePr = mkLabel(scrHome, &lv_font_montserrat_16, C_DIM, 172);
+  lblHomeMsg = mkLabel(scrHome, &lv_font_montserrat_20, C_DIM, 0);
+  lv_label_set_long_mode(lblHomeMsg, LV_LABEL_LONG_WRAP);
+  lv_obj_set_width(lblHomeMsg, 320);
+  lv_obj_t *hint = mkLabel(scrHome, &lv_font_montserrat_14, C_DIM, 202);
+  lv_label_set_text(hint, "PC : appui long");
+}
+
+static void refreshHome() {
+  HaData d = haData();
+  bool ok = haConfigured() && d.valid;
+  for (int i = 0; i < HA_MAX_CLIMATE; i++) {
+    if (ok && i < d.nClimate) lv_obj_clear_flag(rows[i].row, LV_OBJ_FLAG_HIDDEN);
+    else lv_obj_add_flag(rows[i].row, LV_OBJ_FLAG_HIDDEN);
+  }
+  if (ok) {
+    lv_obj_clear_flag(pcRow, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(lblHomeMsg, LV_OBJ_FLAG_HIDDEN);
+  } else {
+    lv_obj_add_flag(pcRow, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_clear_flag(lblHomeMsg, LV_OBJ_FLAG_HIDDEN);
+    if (!haConfigured())
+      lv_label_set_text(lblHomeMsg, "Home Assistant non configure.\nRenseigne l'URL et le jeton sur la page web de la montre.");
+    else
+      lv_label_set_text_fmt(lblHomeMsg, "Home Assistant :\n%s", haStatus());
+    lv_label_set_text(lblHomeTop, "");
+    lv_label_set_text(lblHomePr, "");
+    return;
+  }
+
+  if (millis() > s_homeFlashUntil) {
+    bool old = millis() - d.fetchedMs > 30000;
+    lv_label_set_text(lblHomeTitle, old ? LV_SYMBOL_HOME " Maison (ancien)" : LV_SYMBOL_HOME " Maison");
+  }
+  char buf[96];
+  snprintf(buf, sizeof(buf), "RDC %.1f\xC2\xB0   Ext %.0f\xC2\xB0   %s", d.rdc, d.ext,
+           d.boiler ? LV_SYMBOL_CHARGE " chaudiere" : "chaudiere off");
+  lv_label_set_text(lblHomeTop, buf);
+  lv_obj_set_style_text_color(lblHomeTop, d.boiler ? C_ACCENT : lv_color_white(), 0);
+
+  for (int i = 0; i < d.nClimate; i++) {
+    ClimRow &r = rows[i];
+    const HaClimate &c = d.cl[i];
+    lv_label_set_text(r.name, c.name);
+    lv_label_set_text_fmt(r.cur, "%.1f\xC2\xB0 %s", c.cur, c.state);
+    // consigne en attente : on l'envoie 1,2 s après le dernier appui
+    if (r.pendingState == 1 && millis() - r.lastPress > 1200) {
+      char body[120];
+      snprintf(body, sizeof(body), "{\"entity_id\":\"%s\",\"temperature\":%.1f}", c.id, r.pendingSet);
+      haCall("climate", "set_temperature", String(body));
+      r.pendingState = 2;
+      r.lastPress = millis();
+    }
+    if (r.pendingState == 2 && (fabsf(c.set - r.pendingSet) < 0.05f || millis() - r.lastPress > 15000)) {
+      r.pendingState = 0;
+    }
+    float shown = r.pendingState ? r.pendingSet : c.set;
+    lv_label_set_text_fmt(r.set, "%.1f", shown);
+    lv_obj_set_style_text_color(r.set, r.pendingState ? C_ACCENT : lv_color_white(), 0);
+    bool on = strcmp(c.state, "off") != 0;
+    lv_obj_set_style_bg_color(r.pwr, on ? C_ACCENT : lv_color_hex(0x2C2C2E), 0);
+    lv_obj_set_style_text_color(lv_obj_get_child(r.pwr, 0), on ? lv_color_black() : lv_color_white(), 0);
+  }
+  snprintf(buf, sizeof(buf), "Ender %s   Neptune %s", d.printing[0] ? "imprime" : "libre",
+           d.printing[1] ? "imprime" : "libre");
+  lv_label_set_text(lblHomePr, buf);
+}
+
 static void buildClock() {
   scrClock = mkScreen();
   lv_obj_add_event_cb(scrClock, onClockTap, LV_EVENT_CLICKED, nullptr);
+  lv_obj_add_event_cb(scrClock, onGesture, LV_EVENT_GESTURE, nullptr);
 
   arcSec = lv_arc_create(scrClock);
   lv_obj_set_size(arcSec, W - 14, H - 14);
@@ -382,6 +600,7 @@ void uiBegin() {
   buildClock();
   buildInfo();
   buildProgress();
+  buildHome();
   lv_scr_load(scrClock);
   refreshClock(true);
   s_lastActivity = millis();
@@ -435,6 +654,12 @@ void uiLoop() {
   if (!s_sleeping) {
     lv_obj_t *act = lv_scr_act();
     if (act == scrClock) refreshClock(false);
+    static uint32_t lastHome = 0;
+    haSetActive(act == scrHome);
+    if (act == scrHome && millis() - lastHome > 400) {
+      lastHome = millis();
+      refreshHome();
+    }
     static uint32_t lastInfo = 0;
     if (act == scrInfo && millis() - lastInfo > 1000) {
       lastInfo = millis();

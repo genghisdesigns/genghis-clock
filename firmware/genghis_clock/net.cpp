@@ -2,6 +2,7 @@
 #include "config.h"
 #include "settings.h"
 #include "board.h"
+#include "ha.h"
 #include <WiFi.h>
 #include <WiFiManager.h>
 #include <WebServer.h>
@@ -29,6 +30,9 @@ static Weather s_weather{false, 0, 0, 0, 0, 0};
 static char s_wxStatus[96] = "pas encore interrogee";  // diagnostic affiché sur la page web
 #define WX_STATUS(...) snprintf(s_wxStatus, sizeof(s_wxStatus), __VA_ARGS__)
 static TaskHandle_t s_wxTask = nullptr;
+static SemaphoreHandle_t s_tls = nullptr;  // créé dans netBegin(), avant les tâches
+void netTlsLock() { if (s_tls) xSemaphoreTake(s_tls, portMAX_DELAY); }
+void netTlsUnlock() { if (s_tls) xSemaphoreGive(s_tls); }
 
 // --------------------------------------------------------------------------
 //  Utilitaires
@@ -118,6 +122,7 @@ static void handleRoot() {
     h += "<tr><td>Batterie</td><td>" + String(b.percent) + " % &middot; " + String(b.mv / 1000.0f, 2) + " V" +
          (b.charging ? " &middot; en charge" : "") + "</td></tr>";
   h += "<tr><td>Meteo</td><td>" + htmlEscape(String(s_wxStatus)) + "</td></tr>";
+  h += "<tr><td>Home Assistant</td><td>" + htmlEscape(String(haStatus())) + "</td></tr>";
   h += "<tr><td>Memoire</td><td>" + String(ESP.getFreeHeap() / 1024) + " ko libres</td></tr>";
   h += "</table></div>";
 
@@ -150,6 +155,8 @@ static void handleRoot() {
     h += "<label>Longitude</label><input name=lon inputmode=decimal value=\"" + String(g_settings.lon, 4) + "\">";
     h += "<label>Luminosite (10-255)</label><input name=br type=number min=10 max=255 value=" + String(g_settings.brightness) + ">";
     h += "<label>Extinction sur batterie (s, 0 = jamais)</label><input name=sl type=number min=0 max=3600 value=" + String(g_settings.sleepS) + ">";
+    h += "<label>Home Assistant : URL (ex. https://xxx.ts.net)</label><input name=hau inputmode=url value=\"" + htmlEscape(g_settings.haUrl) + "\">";
+    h += String("<label>Home Assistant : jeton longue duree (") + (g_settings.haToken.length() ? "defini, vide = inchange" : "absent") + ")</label><input name=hat type=password autocomplete=off>";
     h += "<label>Nouveau mot de passe (vide = inchange, 8 car. min)</label><input name=pw type=password autocomplete=new-password>";
     h += "<button>Enregistrer</button></form></div>";
   }
@@ -188,6 +195,15 @@ static void handleSettings() {
   if (server.arg("lon").length()) g_settings.lon = server.arg("lon").toFloat();
   g_settings.brightness = constrain(server.arg("br").toInt(), 10, 255);
   g_settings.sleepS = constrain(server.arg("sl").toInt(), 0, 3600);
+  if (server.hasArg("hau")) {
+    String u = server.arg("hau");
+    u.trim();
+    g_settings.haUrl = u;
+  }
+  String tok = server.arg("hat");
+  tok.trim();
+  if (tok.length() > 20) g_settings.haToken = tok;
+  haRefresh();
   String pw = server.arg("pw");
   bool pwChanged = false;
   if (pw.length() >= 8 && pw.length() <= 63) {
@@ -362,7 +378,9 @@ static void weatherTask(void *) {
     bool due = s_weatherRequested || (millis() - last > 15UL * 60UL * 1000UL);
     if (due && WiFi.status() == WL_CONNECTED && !s_updating) {
       s_weatherRequested = false;
+      netTlsLock();
       fetchWeather();
+      netTlsUnlock();
       last = millis();
     }
     vTaskDelay(pdMS_TO_TICKS(2000));
@@ -384,7 +402,9 @@ static void doPull() {
     int pct = total > 0 ? (int)((int64_t)cur * 100 / total) : 0;
     if (pct != lastPct) { lastPct = pct; report(pct, "Installation"); }
   });
+  netTlsLock();
   t_httpUpdate_return r = httpUpdate.update(client, g_settings.updateUrl);
+  netTlsUnlock();
   if (r == HTTP_UPDATE_OK) {
     report(100, "OK, redemarrage");
     delay(1000);
@@ -401,6 +421,7 @@ static void doPull() {
 // --------------------------------------------------------------------------
 void netBegin(bool safeMode) {
   s_safe = safeMode;
+  if (!s_tls) s_tls = xSemaphoreCreateMutex();
   WiFi.mode(WIFI_STA);
   WiFi.setHostname(DEVICE_NAME);
   wm.setHostname(DEVICE_NAME);
@@ -412,6 +433,7 @@ void netBegin(bool safeMode) {
   wm.autoConnect(PORTAL_AP_NAME, g_settings.password.c_str());  // ouvre le portail si échec
   if (!safeMode && !s_wxTask) {
     xTaskCreatePinnedToCore(weatherTask, "meteo", 12288, nullptr, 1, &s_wxTask, 0);
+    haBegin();
   }
 }
 

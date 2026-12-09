@@ -27,3 +27,7 @@ const char *weatherLabel(int code);
 // Rappel pendant une mise à jour : progression 0..100, ou -1 = échec
 typedef void (*UpdateProgressCb)(int percent, const char *msg);
 void netSetProgressCallback(UpdateProgressCb cb);
+
+// Une seule connexion TLS à la fois (météo, HA, mise à jour) pour ménager la RAM
+void netTlsLock();
+void netTlsUnlock();

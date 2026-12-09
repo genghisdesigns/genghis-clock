@@ -19,6 +19,8 @@ struct Settings {
   uint8_t brightness; // 10..255
   uint16_t sleepS;    // extinction écran sur batterie (0 = jamais)
   String password;    // page web + Wi-Fi de config (8 car. min)
+  String haUrl;       // ex. https://xxx.ts.net ou http://192.168.1.x:8123
+  String haToken;     // jeton d'accès longue durée HA
 };
 
 extern Settings g_settings;
