@@ -31,7 +31,8 @@ struct HaAction {
 
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
 static HaData s_data{};
-static char s_status[96] = "non configure";
+static char s_status[160] = "non configure";
+static char s_tlsErr[96] = "";
 static volatile bool s_active = false;
 static volatile bool s_refresh = true;
 static QueueHandle_t s_queue = nullptr;
@@ -102,6 +103,8 @@ static bool request(const char *path, const String &body, String *response, int 
   http.addHeader("Authorization", "Bearer " + token);
   http.addHeader("Content-Type", "application/json");
   code = http.POST(body);
+  s_tlsErr[0] = 0;
+  if (code < 0 && url.startsWith("https://")) tls.lastError(s_tlsErr, sizeof(s_tlsErr));
   if (response && code == 200) *response = http.getString();
   http.end();
   netTlsUnlock();
@@ -117,7 +120,9 @@ static void fetch() {
   int code = 0;
   if (!request("/api/template", body, &resp, code)) {
     if (code == 401) STATUS("jeton refuse (401)");
-    else if (code < 0) STATUS("connexion impossible (%s)", HTTPClient::errorToString(code).c_str());
+    else if (code < 0)
+      STATUS("connexion impossible (%s) %s | heap %u", HTTPClient::errorToString(code).c_str(), s_tlsErr,
+             (unsigned)ESP.getFreeHeap());
     else STATUS("erreur HTTP %d", code);
     return;
   }
