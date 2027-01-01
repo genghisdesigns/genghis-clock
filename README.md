@@ -43,6 +43,12 @@ Horloge / assistant pour la **Waveshare ESP32-S3-Touch-AMOLED-1.75C** (fonctionn
 - **Changer de Wi-Fi à la main** : touche l'écran → appui long sur **Changer Wi-Fi**.
 - **Pas d'horloge sauvegardée** : la 1.75C n'a pas de puce RTC à pile. Après une coupure complète, l'heure revient dès que le Wi-Fi est là.
 
+## Écrans
+
+Balayer vers la gauche depuis l'horloge : **Maison** (températures, thermostats, PC) → **Atelier** (état des imprimantes, consommation, temps d'impression, prise marche/arrêt par appui long, refusée pendant une impression) → **Tâches** (liste `todo.taches` de Home Assistant, appui long = fait). Balayer vers la droite pour revenir, ou toucher le fond d'un écran.
+
+Home Assistant : URL et jeton longue durée à saisir sur la page web de la montre.
+
 ## Si ça plante
 
 | Situation | Ce qui se passe |

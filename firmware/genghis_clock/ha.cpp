@@ -15,8 +15,14 @@ static const char HA_TEMPLATE[] PROGMEM =
   "\"ext\":{{states('sensor.salon_temperature_exterieure')|float(-99)}},"
   "\"boil\":{{is_state('binary_sensor.chaudiere_en_chauffe','on')|tojson}},"
   "\"pc\":{{states('switch.pc_bureau')|tojson}},"
-  "\"pr\":[{{is_state('binary_sensor.ender_en_impression','on')|tojson}},"
-  "{{is_state('binary_sensor.neptune_en_impression','on')|tojson}}],"
+  "\"pr\":[{% for p in [['Ender','ender','ender3v3ke'],['Neptune','neptune','neptune4max']] %}"
+  "{\"n\":{{p[0]|tojson}},\"st\":{{states('sensor.'~p[1]~'_etat')|tojson}},"
+  "\"on\":{{is_state('binary_sensor.'~p[1]~'_en_impression','on')|tojson}},"
+  "\"sw\":{{is_state('switch.'~p[2],'on')|tojson}},"
+  "\"w\":{{states('sensor.'~p[2]~'_consommation_actuelle')|float(0)}},"
+  "\"h\":{{states('sensor.'~p[1]~'_impression_aujourd_hui')|float(0)}},"
+  "\"u\":{{states('sensor.'~p[1]~'_utilisation_7j')|float(0)}}}"
+  "{% if not loop.last %},{% endif %}{% endfor %}],"
   "\"cl\":[{% for s in (states.climate|sort(attribute='entity_id'))[:4] %}"
   "{\"id\":{{s.entity_id|tojson}},\"n\":{{s.name|tojson}},\"st\":{{s.state|tojson}},"
   "\"cur\":{{s.attributes.get('current_temperature',0)|float(0)}},"
@@ -35,6 +41,9 @@ static char s_status[160] = "non configure";
 static char s_tlsErr[96] = "";
 static volatile bool s_active = false;
 static volatile bool s_refresh = true;
+static volatile bool s_tasksActive = false;
+static volatile bool s_refreshTasks = true;
+static HaTasks s_tasks{};
 static QueueHandle_t s_queue = nullptr;
 static TaskHandle_t s_task = nullptr;
 
@@ -138,8 +147,17 @@ static void fetch() {
   d.ext = doc["ext"] | -99.0f;
   d.boiler = doc["boil"] | false;
   strlcpy(d.pc, doc["pc"] | "?", sizeof(d.pc));
-  d.printing[0] = doc["pr"][0] | false;
-  d.printing[1] = doc["pr"][1] | false;
+  for (int i = 0; i < 2; i++) {
+    JsonObject p = doc["pr"][i];
+    HaPrinter &o = d.pr[i];
+    strlcpy(o.name, p["n"] | "?", sizeof(o.name));
+    asciiFold(p["st"] | "?", o.state, sizeof(o.state));
+    o.printing = p["on"] | false;
+    o.powered = p["sw"] | false;
+    o.watts = p["w"] | 0.0f;
+    o.todayH = p["h"] | 0.0f;
+    o.util7 = p["u"] | 0.0f;
+  }
   for (JsonObject c : doc["cl"].as<JsonArray>()) {
     if (d.nClimate >= HA_MAX_CLIMATE) break;
     HaClimate &h = d.cl[d.nClimate++];
@@ -158,8 +176,50 @@ static void fetch() {
   STATUS("OK");
 }
 
+// Tâches : service todo.get_items avec réponse (API REST, HA 2024.8+)
+static void fetchTasks() {
+  String resp;
+  int code = 0;
+  if (!request("/api/services/todo/get_items?return_response",
+               "{\"entity_id\":\"todo.taches\",\"status\":\"needs_action\"}", &resp, code)) {
+    if (code == 400 || code == 404) STATUS("liste todo.taches introuvable (%d)", code);
+    return;
+  }
+  JsonDocument doc;
+  if (deserializeJson(doc, resp)) return;
+  JsonArray items = doc["service_response"]["todo.taches"]["items"];
+  HaTasks t{};
+  t.valid = true;
+  // tri : échéance la plus proche d'abord, sans échéance à la fin
+  size_t total = items.size();
+  t.total = total > 255 ? 255 : total;
+  bool used[64] = {false};
+  size_t lim = total > 64 ? 64 : total;
+  for (int k = 0; k < HA_MAX_TASKS && k < (int)lim; k++) {
+    int best = -1;
+    const char *bestDue = nullptr;
+    for (size_t i = 0; i < lim; i++) {
+      if (used[i]) continue;
+      const char *due = items[i]["due"] | "";
+      if (best < 0) { best = i; bestDue = due; continue; }
+      bool a = due[0], b = bestDue[0];
+      if ((a && !b) || (a && b && strncmp(due, bestDue, 10) < 0)) { best = i; bestDue = due; }
+    }
+    if (best < 0) break;
+    used[best] = true;
+    HaTask &o = t.t[t.n++];
+    strlcpy(o.uid, items[best]["uid"] | "", sizeof(o.uid));
+    asciiFold(items[best]["summary"] | "?", o.summary, sizeof(o.summary));
+    strlcpy(o.due, bestDue, sizeof(o.due));
+  }
+  t.fetchedMs = millis();
+  portENTER_CRITICAL(&s_mux);
+  s_tasks = t;
+  portEXIT_CRITICAL(&s_mux);
+}
+
 static void task(void *) {
-  uint32_t last = 0;
+  uint32_t last = 0, lastTasks = 0;
   for (;;) {
     HaAction a;
     bool hasAction = xQueueReceive(s_queue, &a, pdMS_TO_TICKS(250)) == pdTRUE;
@@ -175,13 +235,20 @@ static void task(void *) {
       int code = 0;
       if (!request(a.path, String(a.body), nullptr, code)) STATUS("commande refusee (%d)", code);
       vTaskDelay(pdMS_TO_TICKS(1200));  // laisser HA appliquer avant de relire
-      s_refresh = true;
+      if (strstr(a.path, "/todo/")) s_refreshTasks = true;
+      else s_refresh = true;
     }
     uint32_t period = s_active ? 10000UL : 300000UL;
     if (s_refresh || millis() - last > period || last == 0) {
       s_refresh = false;
       last = millis();
       fetch();
+    }
+    uint32_t tperiod = s_tasksActive ? 30000UL : 300000UL;
+    if (s_refreshTasks || millis() - lastTasks > tperiod || lastTasks == 0) {
+      s_refreshTasks = false;
+      lastTasks = millis();
+      fetchTasks();
     }
   }
 }
@@ -205,6 +272,26 @@ HaData haData() {
   HaData d = s_data;
   portEXIT_CRITICAL(&s_mux);
   return d;
+}
+
+HaTasks haTasks() {
+  portENTER_CRITICAL(&s_mux);
+  HaTasks t = s_tasks;
+  portEXIT_CRITICAL(&s_mux);
+  return t;
+}
+void haSetTasksActive(bool v) {
+  if (v && !s_tasksActive) s_refreshTasks = true;
+  s_tasksActive = v;
+}
+void haCompleteTask(const char *uid) {
+  JsonDocument d;
+  d["entity_id"] = "todo.taches";
+  d["item"] = uid;
+  d["status"] = "completed";
+  String body;
+  serializeJson(d, body);
+  haCall("todo", "update_item", body);
 }
 
 void haCall(const char *domain, const char *service, const String &jsonBody) {

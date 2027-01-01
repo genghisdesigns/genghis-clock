@@ -24,6 +24,22 @@ static lv_obj_t *arcSec, *cont, *lblTime, *lblDate, *lblWx, *lblWxSub, *lblHome,
 static lv_obj_t *lblInfo, *lblTzBtn;
 static lv_obj_t *arcProg, *lblProgPct, *lblProgMsg;
 static lv_obj_t *scrHome, *lblHomeTitle, *lblHomeTop, *lblHomePr, *lblHomeMsg, *pcRow;
+static lv_obj_t *scrShop, *lblShopTitle, *lblShopMsg;
+static lv_obj_t *scrTasks, *lblTasksTitle, *lblTasksMore, *lblTasksMsg;
+
+struct PrinterCard {
+  lv_obj_t *card, *name, *state, *stats, *pwr;
+};
+static PrinterCard pcards[2];
+static uint32_t s_shopFlashUntil = 0;
+
+struct TaskRow {
+  lv_obj_t *btn, *dot, *label;
+  char uid[40];
+  uint32_t doneAt;  // coché localement, en attente de confirmation HA
+};
+#define TASK_ROWS 6
+static TaskRow trows[TASK_ROWS];
 
 struct ClimRow {
   lv_obj_t *row, *name, *cur, *set, *pwr;
@@ -192,18 +208,32 @@ static void onProgTap(lv_event_t *) {
 // --------------------------------------------------------------------------
 //  Balayage gauche/droite entre l'horloge et l'écran Maison
 // --------------------------------------------------------------------------
+// Ordre des écrans : Horloge <-> Maison <-> Atelier <-> Tâches
 static void onGesture(lv_event_t *e) {
+  lv_obj_t *order[] = {scrClock, scrHome, scrShop, scrTasks};
+  const int n = sizeof(order) / sizeof(order[0]);
   lv_obj_t *scr = lv_event_get_current_target(e);
   lv_dir_t dir = lv_indev_get_gesture_dir(lv_indev_get_act());
-  if (scr == scrClock && dir == LV_DIR_LEFT) {
-    lv_scr_load_anim(scrHome, LV_SCR_LOAD_ANIM_MOVE_LEFT, 200, 0, false);
-  } else if (scr == scrHome && dir == LV_DIR_RIGHT) {
-    lv_scr_load_anim(scrClock, LV_SCR_LOAD_ANIM_MOVE_RIGHT, 200, 0, false);
-    refreshClock(true);
+  int i = 0;
+  while (i < n && order[i] != scr) i++;
+  if (i == n) return;
+  if (dir == LV_DIR_LEFT && i + 1 < n) {
+    lv_scr_load_anim(order[i + 1], LV_SCR_LOAD_ANIM_MOVE_LEFT, 200, 0, false);
+  } else if (dir == LV_DIR_RIGHT && i > 0) {
+    lv_scr_load_anim(order[i - 1], LV_SCR_LOAD_ANIM_MOVE_RIGHT, 200, 0, false);
+    if (i - 1 == 0) refreshClock(true);
   } else {
     return;
   }
   lv_indev_wait_release(lv_indev_get_act());  // pas de "clic" à la fin du balayage
+}
+
+// Toucher le fond d'un écran secondaire ramène à l'horloge
+static void onBgTapToClock(lv_event_t *e) {
+  if (lv_event_get_target(e) == lv_event_get_current_target(e)) {
+    lv_scr_load(scrClock);
+    refreshClock(true);
+  }
 }
 
 // --------------------------------------------------------------------------
@@ -390,9 +420,216 @@ static void refreshHome() {
     lv_obj_set_style_bg_color(r.pwr, on ? C_ACCENT : lv_color_hex(0x2C2C2E), 0);
     lv_obj_set_style_text_color(lv_obj_get_child(r.pwr, 0), on ? lv_color_black() : lv_color_white(), 0);
   }
-  snprintf(buf, sizeof(buf), "Ender %s   Neptune %s", d.printing[0] ? "imprime" : "libre",
-           d.printing[1] ? "imprime" : "libre");
+  snprintf(buf, sizeof(buf), "Ender %s   Neptune %s", d.pr[0].printing ? "imprime" : "libre",
+           d.pr[1].printing ? "imprime" : "libre");
   lv_label_set_text(lblHomePr, buf);
+}
+
+// --------------------------------------------------------------------------
+//  Écran Atelier (imprimantes 3D)
+// --------------------------------------------------------------------------
+static void onPrinterPower(lv_event_t *e) {
+  int i = (int)(intptr_t)lv_event_get_user_data(e);
+  HaData d = haData();
+  if (!d.valid) return;
+  static const char *SW[] = {"switch.ender3v3ke", "switch.neptune4max"};
+  if (d.pr[i].powered && d.pr[i].printing) {
+    // jamais couper le courant pendant une impression
+    lv_label_set_text(lblShopTitle, "Impression en cours !");
+    s_shopFlashUntil = millis() + 2500;
+    return;
+  }
+  String body = String("{\"entity_id\":\"") + SW[i] + "\"}";
+  haCall("switch", d.pr[i].powered ? "turn_off" : "turn_on", body);
+  lv_label_set_text(lblShopTitle, d.pr[i].powered ? "Extinction..." : "Allumage...");
+  s_shopFlashUntil = millis() + 2000;
+}
+
+static void buildShop() {
+  scrShop = mkScreen();
+  lv_obj_add_event_cb(scrShop, onGesture, LV_EVENT_GESTURE, nullptr);
+  lv_obj_add_event_cb(scrShop, onBgTapToClock, LV_EVENT_CLICKED, nullptr);
+  lblShopTitle = mkLabel(scrShop, &lv_font_montserrat_24, C_ACCENT, -175);
+  lv_label_set_text(lblShopTitle, "Atelier 3D");
+
+  for (int i = 0; i < 2; i++) {
+    PrinterCard &c = pcards[i];
+    c.card = lv_obj_create(scrShop);
+    lv_obj_set_size(c.card, 370, 118);
+    lv_obj_align(c.card, LV_ALIGN_CENTER, 0, -72 + i * 132);
+    lv_obj_set_style_bg_color(c.card, lv_color_hex(0x1C1C1E), 0);
+    lv_obj_set_style_border_width(c.card, 0, 0);
+    lv_obj_set_style_radius(c.card, 22, 0);
+    lv_obj_set_style_pad_all(c.card, 0, 0);
+    lv_obj_clear_flag(c.card, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(c.card, LV_OBJ_FLAG_CLICKABLE);
+
+    c.name = lv_label_create(c.card);
+    lv_obj_set_style_text_font(c.name, &lv_font_montserrat_24, 0);
+    lv_obj_align(c.name, LV_ALIGN_TOP_LEFT, 18, 10);
+    c.state = lv_label_create(c.card);
+    lv_obj_set_style_text_font(c.state, &lv_font_montserrat_20, 0);
+    lv_obj_align(c.state, LV_ALIGN_TOP_LEFT, 18, 44);
+    c.stats = lv_label_create(c.card);
+    lv_obj_set_style_text_font(c.stats, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_color(c.stats, C_DIM, 0);
+    lv_obj_align(c.stats, LV_ALIGN_TOP_LEFT, 18, 76);
+
+    c.pwr = lv_btn_create(c.card);
+    lv_obj_set_size(c.pwr, 78, 78);
+    lv_obj_align(c.pwr, LV_ALIGN_RIGHT_MID, -14, 0);
+    lv_obj_set_style_radius(c.pwr, 39, 0);
+    lv_obj_add_event_cb(c.pwr, onPrinterPower, LV_EVENT_LONG_PRESSED, (void *)(intptr_t)i);
+    lv_obj_t *l = lv_label_create(c.pwr);
+    lv_obj_set_style_text_font(l, &lv_font_montserrat_28, 0);
+    lv_label_set_text(l, LV_SYMBOL_POWER);
+    lv_obj_center(l);
+  }
+  lblShopMsg = mkLabel(scrShop, &lv_font_montserrat_20, C_DIM, 0);
+  lv_label_set_long_mode(lblShopMsg, LV_LABEL_LONG_WRAP);
+  lv_obj_set_width(lblShopMsg, 320);
+  lv_obj_t *hint = mkLabel(scrShop, &lv_font_montserrat_14, C_DIM, 190);
+  lv_label_set_text(hint, "prise : appui long");
+}
+
+static void refreshShop() {
+  HaData d = haData();
+  bool ok = haConfigured() && d.valid;
+  for (int i = 0; i < 2; i++) {
+    if (ok) lv_obj_clear_flag(pcards[i].card, LV_OBJ_FLAG_HIDDEN);
+    else lv_obj_add_flag(pcards[i].card, LV_OBJ_FLAG_HIDDEN);
+  }
+  if (!ok) {
+    lv_obj_clear_flag(lblShopMsg, LV_OBJ_FLAG_HIDDEN);
+    lv_label_set_text_fmt(lblShopMsg, "Home Assistant :\n%s", haConfigured() ? haStatus() : "non configure");
+    return;
+  }
+  lv_obj_add_flag(lblShopMsg, LV_OBJ_FLAG_HIDDEN);
+  if (millis() > s_shopFlashUntil) lv_label_set_text(lblShopTitle, "Atelier 3D");
+  for (int i = 0; i < 2; i++) {
+    const HaPrinter &p = d.pr[i];
+    PrinterCard &c = pcards[i];
+    lv_label_set_text(c.name, p.name);
+    lv_obj_set_style_text_color(c.name, p.printing ? C_ACCENT : lv_color_white(), 0);
+    lv_label_set_text(c.state, p.state);
+    lv_obj_set_style_text_color(c.state, p.printing ? C_ACCENT : lv_color_white(), 0);
+    lv_label_set_text_fmt(c.stats, "%.0f W   auj. %.1f h   7j %.0f%%", p.watts, p.todayH, p.util7);
+    lv_obj_set_style_bg_color(c.pwr, p.powered ? C_ACCENT : lv_color_hex(0x2C2C2E), 0);
+    lv_obj_set_style_text_color(lv_obj_get_child(c.pwr, 0), p.powered ? lv_color_black() : lv_color_white(), 0);
+  }
+}
+
+// --------------------------------------------------------------------------
+//  Écran Tâches (liste HA todo.taches)
+// --------------------------------------------------------------------------
+static void onTaskDone(lv_event_t *e) {
+  int i = (int)(intptr_t)lv_event_get_user_data(e);
+  TaskRow &r = trows[i];
+  if (!r.uid[0] || r.doneAt) return;
+  haCompleteTask(r.uid);
+  r.doneAt = millis();
+  lv_obj_set_style_text_color(r.label, C_DIM, 0);
+  lv_obj_set_style_text_decor(r.label, LV_TEXT_DECOR_STRIKETHROUGH, 0);
+  lv_obj_set_style_bg_color(r.dot, C_ACCENT, 0);
+}
+
+static void buildTasks() {
+  scrTasks = mkScreen();
+  lv_obj_add_event_cb(scrTasks, onGesture, LV_EVENT_GESTURE, nullptr);
+  lv_obj_add_event_cb(scrTasks, onBgTapToClock, LV_EVENT_CLICKED, nullptr);
+  lblTasksTitle = mkLabel(scrTasks, &lv_font_montserrat_24, C_ACCENT, -178);
+  lv_label_set_text(lblTasksTitle, LV_SYMBOL_LIST " Taches");
+
+  for (int i = 0; i < TASK_ROWS; i++) {
+    TaskRow &r = trows[i];
+    r.btn = lv_obj_create(scrTasks);
+    lv_obj_set_size(r.btn, 340, 46);
+    lv_obj_align(r.btn, LV_ALIGN_CENTER, 0, -126 + i * 50);
+    lv_obj_set_style_bg_opa(r.btn, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_side(r.btn, LV_BORDER_SIDE_BOTTOM, 0);
+    lv_obj_set_style_border_color(r.btn, lv_color_hex(0x2C2C2E), 0);
+    lv_obj_set_style_border_width(r.btn, 1, 0);
+    lv_obj_set_style_radius(r.btn, 0, 0);
+    lv_obj_set_style_pad_all(r.btn, 0, 0);
+    lv_obj_clear_flag(r.btn, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_event_cb(r.btn, onTaskDone, LV_EVENT_LONG_PRESSED, (void *)(intptr_t)i);
+
+    r.dot = lv_obj_create(r.btn);
+    lv_obj_set_size(r.dot, 24, 24);
+    lv_obj_align(r.dot, LV_ALIGN_LEFT_MID, 8, 0);
+    lv_obj_set_style_radius(r.dot, 12, 0);
+    lv_obj_set_style_bg_color(r.dot, lv_color_black(), 0);
+    lv_obj_set_style_border_color(r.dot, C_ACCENT, 0);
+    lv_obj_set_style_border_width(r.dot, 2, 0);
+    lv_obj_clear_flag(r.dot, LV_OBJ_FLAG_CLICKABLE);
+
+    r.label = lv_label_create(r.btn);
+    lv_obj_set_style_text_font(r.label, &lv_font_montserrat_18, 0);
+    lv_label_set_long_mode(r.label, LV_LABEL_LONG_DOT);
+    lv_obj_set_width(r.label, 290);
+    lv_obj_align(r.label, LV_ALIGN_LEFT_MID, 44, 0);
+  }
+  lblTasksMore = mkLabel(scrTasks, &lv_font_montserrat_16, C_DIM, 178);
+  lblTasksMsg = mkLabel(scrTasks, &lv_font_montserrat_20, C_DIM, 0);
+  lv_label_set_long_mode(lblTasksMsg, LV_LABEL_LONG_WRAP);
+  lv_obj_set_width(lblTasksMsg, 320);
+  lv_obj_t *hint = mkLabel(scrTasks, &lv_font_montserrat_14, C_DIM, 204);
+  lv_label_set_text(hint, "appui long = fait");
+}
+
+static void refreshTasks() {
+  HaTasks t = haTasks();
+  if (!haConfigured() || !t.valid) {
+    for (int i = 0; i < TASK_ROWS; i++) lv_obj_add_flag(trows[i].btn, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_clear_flag(lblTasksMsg, LV_OBJ_FLAG_HIDDEN);
+    lv_label_set_text_fmt(lblTasksMsg, "Home Assistant :\n%s", haConfigured() ? haStatus() : "non configure");
+    lv_label_set_text(lblTasksMore, "");
+    return;
+  }
+  time_t now = time(nullptr);
+  struct tm lt;
+  localtime_r(&now, &lt);
+  char today[12];
+  strftime(today, sizeof(today), "%Y-%m-%d", &lt);
+
+  lv_label_set_text_fmt(lblTasksTitle, LV_SYMBOL_LIST " Taches (%d)", t.total);
+  if (t.n == 0) {
+    for (int i = 0; i < TASK_ROWS; i++) lv_obj_add_flag(trows[i].btn, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_clear_flag(lblTasksMsg, LV_OBJ_FLAG_HIDDEN);
+    lv_label_set_text(lblTasksMsg, LV_SYMBOL_OK " Rien a faire.\nAjoute des taches dans la liste \"Taches\" de Home Assistant.");
+    lv_label_set_text(lblTasksMore, "");
+    return;
+  }
+  lv_obj_add_flag(lblTasksMsg, LV_OBJ_FLAG_HIDDEN);
+  for (int i = 0; i < TASK_ROWS; i++) {
+    TaskRow &r = trows[i];
+    if (i >= t.n) {
+      lv_obj_add_flag(r.btn, LV_OBJ_FLAG_HIDDEN);
+      r.uid[0] = 0;
+      continue;
+    }
+    const HaTask &k = t.t[i];
+    lv_obj_clear_flag(r.btn, LV_OBJ_FLAG_HIDDEN);
+    if (strcmp(r.uid, k.uid) != 0) {  // nouvelle tâche à cette ligne : remettre à zéro l'état "coché"
+      strlcpy(r.uid, k.uid, sizeof(r.uid));
+      r.doneAt = 0;
+    }
+    if (r.doneAt && millis() - r.doneAt > 15000) r.doneAt = 0;  // HA n'a pas confirmé
+    bool overdue = k.due[0] && strcmp(k.due, today) < 0;
+    bool dueToday = k.due[0] && strcmp(k.due, today) == 0;
+    char txt[80];
+    if (overdue) snprintf(txt, sizeof(txt), "%s  (%s)", k.summary, k.due + 5);
+    else if (dueToday) snprintf(txt, sizeof(txt), "%s  (auj.)", k.summary);
+    else if (k.due[0]) snprintf(txt, sizeof(txt), "%s  (%s)", k.summary, k.due + 5);
+    else snprintf(txt, sizeof(txt), "%s", k.summary);
+    lv_label_set_text(r.label, txt);
+    if (r.doneAt) continue;  // garder l'aspect "coché"
+    lv_obj_set_style_text_decor(r.label, LV_TEXT_DECOR_NONE, 0);
+    lv_obj_set_style_bg_color(r.dot, lv_color_black(), 0);
+    lv_obj_set_style_text_color(r.label, overdue ? lv_color_hex(0xFF6B6B) : lv_color_white(), 0);
+  }
+  if (t.total > TASK_ROWS) lv_label_set_text_fmt(lblTasksMore, "+ %d autres", t.total - TASK_ROWS);
+  else lv_label_set_text(lblTasksMore, "");
 }
 
 static void buildClock() {
@@ -548,6 +785,8 @@ static void refreshClock(bool force) {
   } else if (b.usb) {
     st += LV_SYMBOL_USB;
   }
+  HaTasks tk = haTasks();
+  if (tk.valid && tk.total > 0) st += "    " LV_SYMBOL_LIST " " + String(tk.total);
   st += "    ";
   switch (netState()) {
     case NetState::Online: st += LV_SYMBOL_WIFI; break;
@@ -614,6 +853,8 @@ void uiBegin() {
   buildInfo();
   buildProgress();
   buildHome();
+  buildShop();
+  buildTasks();
   lv_scr_load(scrClock);
   refreshClock(true);
   s_lastActivity = millis();
@@ -668,10 +909,13 @@ void uiLoop() {
     lv_obj_t *act = lv_scr_act();
     if (act == scrClock) refreshClock(false);
     static uint32_t lastHome = 0;
-    haSetActive(act == scrHome);
-    if (act == scrHome && millis() - lastHome > 400) {
+    haSetActive(act == scrHome || act == scrShop);
+    haSetTasksActive(act == scrTasks);
+    if (millis() - lastHome > 400) {
       lastHome = millis();
-      refreshHome();
+      if (act == scrHome) refreshHome();
+      else if (act == scrShop) refreshShop();
+      else if (act == scrTasks) refreshTasks();
     }
     static uint32_t lastInfo = 0;
     if (act == scrInfo && millis() - lastInfo > 1000 && millis() > s_infoHoldUntil) {
